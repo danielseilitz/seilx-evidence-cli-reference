@@ -39,17 +39,18 @@ production readiness.
 # Run from the repository root
 npm install
 
-# Build a synthetic evidence packet
-./bin/seilx.mjs build examples/Evidence_Packet_001
+# Verify the included sample packet (requires openssl on PATH)
+node bin/seilx.mjs verify examples/Evidence_Packet_001
 
-# Verify a packet
-./bin/seilx.mjs verify examples/Evidence_Packet_001
+# Build a new synthetic packet in a separate folder.
+# It has no RFC 3161 timestamps yet, so verify reports FAILED until it is timestamped.
+node bin/seilx.mjs build ./my-packet
 
 # Emit RFC 8785 canonical bytes of a JSON file
-./bin/seilx.mjs canonicalize examples/Evidence_Packet_001/association.json
+node bin/seilx.mjs canonicalize examples/Evidence_Packet_001/association.json
 
 # Fresh Ed25519 keypair (never commit private_key.pem)
-./bin/seilx.mjs keygen ./keys
+node bin/seilx.mjs keygen ./keys
 ```
 
 ## Getting real RFC 3161 timestamps
@@ -57,7 +58,8 @@ npm install
 ### Automated (recommended)
 
 ```sh
-./bin/seilx.mjs timestamp examples/Evidence_Packet_001
+node bin/seilx.mjs timestamp ./my-packet
+node bin/seilx.mjs verify ./my-packet
 ```
 
 For each artifact (`evidence.json`, `neomundi_artifact.json`,
@@ -130,12 +132,14 @@ file is present.
 ## Tamper test
 
 ```sh
-./bin/seilx.mjs build /tmp/pkt
-./bin/seilx.mjs verify /tmp/pkt          # -> VERIFIED
+pkt="$(mktemp -d)"
+cp -R examples/Evidence_Packet_001/. "$pkt/"
+node bin/seilx.mjs verify "$pkt"  # -> VERIFIED with 1 warning
 
-sed -i.bak 's/0.42/0.43/' /tmp/pkt/neomundi_artifact.json
+sed 's/0\.42/0.43/' "$pkt/neomundi_artifact.json" > "$pkt/neomundi_artifact.json.tmp"
+mv "$pkt/neomundi_artifact.json.tmp" "$pkt/neomundi_artifact.json"
 
-./bin/seilx.mjs verify /tmp/pkt          # -> FAILED, names neomundi_artifact.json
+node bin/seilx.mjs verify "$pkt"  # -> FAILED, names neomundi_artifact.json
 ```
 
 ## Roadmap
@@ -212,7 +216,7 @@ here, not mid-pilot.
 ## Hardening test matrix (`seilx test`)
 
 ```sh
-./bin/seilx.mjs test
+node bin/seilx.mjs test
 ```
 
 Runs the full v0.1 hardening matrix and returns a table plus a JSON
