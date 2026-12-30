@@ -36,7 +36,7 @@ production readiness.
 ## Install & use
 
 ```sh
-cd cli
+# Run from the repository root
 npm install
 
 # Build a synthetic evidence packet
