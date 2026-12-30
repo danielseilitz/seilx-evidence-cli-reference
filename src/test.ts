@@ -107,10 +107,10 @@ export async function runTestMatrix(): Promise<{ rows: Row[]; vectorDetails: unk
   // ---- 2. Full packet build + tamper detection ----
   const packetDir = await mkdtemp(join(tmpdir(), "seilx-test-"));
   await buildEvidencePacket({ outDir: packetDir });
-  const clean = await verifyPacket(packetDir);
-  const cleanCrypto = clean.checks.every((c) => c.ok || c.warn);
+  const clean = await verifyPacket(packetDir, { profile: "integrity-only" });
+  const cleanCrypto = clean.ok && clean.checks.every((c) => c.ok || c.warn);
   record(
-    "Untampered packet: integrity + signature pass",
+    "Untampered packet (integrity-only): integrity + signature pass",
     "all crypto checks pass",
     cleanCrypto ? "all crypto checks pass" : "FAIL: " + clean.checks.filter((c) => !c.ok).map((c) => c.name).join(", "),
     cleanCrypto,
@@ -182,9 +182,20 @@ export async function runTestMatrix(): Promise<{ rows: Row[]; vectorDetails: unk
   {
     const r = await verifyPacket(packetDir);
     const tsa = r.checks.find((c) => c.name === "timestamps");
-    const isWarn = !!tsa && tsa.ok && !!tsa.warn;
+    const isFail = !!tsa && !tsa.ok && !r.ok;
     record(
-      "No RFC 3161 tokens present: WARN/SKIP (not PASS)",
+      "No RFC 3161 tokens, default profile: packet FAILS",
+      "FAIL",
+      tsa ? (tsa.ok ? (tsa.warn ? "WARN" : "PASS") : "FAIL") : "missing",
+      isFail,
+    );
+  }
+  {
+    const r = await verifyPacket(packetDir, { profile: "integrity-only" });
+    const tsa = r.checks.find((c) => c.name === "timestamps");
+    const isWarn = !!tsa && tsa.ok && !!tsa.warn && r.ok;
+    record(
+      "No RFC 3161 tokens, integrity-only: WARN (never PASS)",
       "WARN",
       tsa ? (tsa.ok ? (tsa.warn ? "WARN" : "PASS") : "FAIL") : "missing",
       isWarn,

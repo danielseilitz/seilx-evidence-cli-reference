@@ -237,7 +237,8 @@ summary. It exercises:
   upgrade identity to `PASS`. Only `seilx verify --external-key <pem>`
   (out-of-band retrieval) can upgrade it, after fingerprints match.
 - **Temporal anchoring** — absence of RFC 3161 tokens produces
-  `WARN/SKIP`, never `PASS`. A valid `.tsr` verified against a
+  `FAIL` by default and `WARN` with `--profile integrity-only`, never
+  `PASS`. A valid `.tsr` verified against a
   configured CA is required for `PASS`.
 
 ## SEILX numeric interoperability profile
