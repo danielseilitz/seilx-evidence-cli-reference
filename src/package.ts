@@ -34,6 +34,11 @@ export async function packagePacket(opts: PackageOptions): Promise<PackageReport
   const base = basename(packetDir);
   const outPath = resolve(opts.outPath ?? `${packetDir}.tar.gz`);
 
+  const tarVersion = spawnSync("tar", ["--version"], {encoding:"utf8"});
+  if (tarVersion.status !== 0 || !/GNU tar/i.test(tarVersion.stdout ?? "")) {
+    throw new Error("GNU tar is required for deterministic packaging. On Windows put Git's usr/bin before system tar on PATH.");
+  }
+
   // Collect top-level files for reviewer checklist.
   const entries = await readdir(packetDir, { withFileTypes: true });
   const topFiles: string[] = [];
@@ -53,6 +58,7 @@ export async function packagePacket(opts: PackageOptions): Promise<PackageReport
   const r = spawnSync(
     "tar",
     [
+      "--force-local",
       "--sort=name",
       "--owner=0",
       "--group=0",
@@ -106,11 +112,9 @@ function renderReviewMd(name: string, hashes: Array<{ file: string; sha256: stri
   const table = hashes.map((h) => `| \`${h.file}\` | \`${h.sha256}\` |`).join("\n");
   return `# Review bundle — ${name}
 
-**Synthetic. Reference implementation v0.1. Not a production system.**
+**Synthetic. Reference implementation v0.2.0. Not a production system.**
 
-This directory is a self-contained verification package. A reviewer
-with only \`openssl\` and \`sha256sum\` can confirm every claim below
-without contacting the packet author.
+This reviewer checklist is auxiliary, not authenticated. External trust references are required for relevant claims.
 
 ## What to check, in order
 
@@ -139,34 +143,35 @@ without contacting the packet author.
    upgrade identity from WARN to PASS, fetch the claimed public key
    from a stable, out-of-packet source and run:
    \`\`\`sh
-   seilx verify . --external-key ./published_key.pem
+   seilx verify . --external-key /external/published_key.pem --tsa-ca /external/ca.pem --tsa-ca-sha256 <64-hex>
    \`\`\`
 
 5. **RFC 3161 timestamps** (if \`timestamps/*.tsr\` present)
    \`\`\`sh
    openssl ts -verify -data <artifact> -in timestamps/<artifact>.tsr \\
-     -CAfile timestamps/tsa_ca.pem -untrusted timestamps/tsa.crt
+     -CAfile <externally-established-ca.pem> -untrusted timestamps/tsa.crt
    \`\`\`
    Also confirm \`association.tsr\` \`genTime\` is strictly later than
    every source \`.tsr\` \`genTime\` — same-second results are WARN, not PASS.
 
 6. **Machine-readable report** (for CI or logging)
    \`\`\`sh
-   seilx verify . --json > verify-report.json
+   seilx verify . --external-key /external/published_key.pem --tsa-ca /external/ca.pem --tsa-ca-sha256 <64-hex> --json > verify-report.json
    \`\`\`
-   Stable schema: \`seilx-verify-report/0.1\`.
+   Schema: \`seilx-verify-report/0.2\`.
 
 ## Expected top-level hashes
 
-If the bundle you received is intact, these are the SHA-256 hashes of
-every top-level file at build time:
+These were the SHA-256 hashes of the top-level files when the bundle was
+packaged. This list is inside the bundle, so it is only useful when you
+compare it with hashes received separately:
 
 | file | sha256 |
 |------|--------|
 ${table}
 
-A mismatch on any of these means the bundle was modified after
-packaging — reject it and request a fresh one.
+A mismatch means the files differ from the time of packaging. Files under
+\`timestamps/\` are not in this list.
 
 ## Reproducibility
 
@@ -176,7 +181,7 @@ with the same inputs must produce byte-identical files. Check
 
 \`\`\`sh
 seilx build /tmp/rebuild --source-date <manifest.built_at> --key <same_private_key>
-diff -r /tmp/rebuild ./   # must be empty modulo REVIEW.md
+diff -r /tmp/rebuild ./   # only REVIEW.md and files under timestamps/ may differ
 \`\`\`
 
 ## Nothing in this bundle claims

@@ -1,8 +1,8 @@
 {
   "name": "seilx-evidence-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "SEILX reference implementation v0.1 — synthetic evidence packet builder + verifier. Reference only, not a production system.",
+  "description": "SEILX reference implementation v0.2.0 — synthetic evidence packet builder and verifier. Reference only, not a production system.",
   "type": "module",
   "bin": {
     "seilx": "./bin/seilx.mjs"
@@ -10,7 +10,9 @@
   "scripts": {
     "seilx": "node --experimental-strip-types src/cli.ts",
     "demo": "node --experimental-strip-types src/cli.ts demo",
-    "verify:demo": "node --experimental-strip-types src/cli.ts verify examples/Evidence_Packet_001"
+    "verify:demo": "node --experimental-strip-types src/cli.ts verify examples/Evidence_Packet_001",
+    "test:matrix": "node --experimental-strip-types src/cli.ts test",
+    "test:regression": "node tests/regression.mjs"
   },
   "engines": {
     "node": ">=22.6.0"

@@ -1,6 +1,8 @@
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, readdir, lstat, realpath, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, isAbsolute, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { parseSeilxJson } from "./profile.ts";
 import { canonicalJson } from "./canonicalize.ts";
 import { sha256Hex, publicKeyFingerprintSpkiSha256 } from "./hash.ts";
 import { loadPublicKey, verifyBytes } from "./sign.ts";
@@ -17,7 +19,7 @@ const publicKeyFingerprint = publicKeyFingerprintSpkiSha256;
 
 export interface VerifyReport {
   ok: boolean;
-  checks: Array<{ name: string; ok: boolean; warn?: boolean; detail: string; file?: string }>;
+  checks: Array<{ name: string; ok: boolean; warn?: boolean; note?: boolean; detail: string; file?: string }>;
 }
 
 export type OrderStatus = "PASS" | "WARN" | "FAIL";
@@ -75,6 +77,9 @@ export interface VerifyOptions {
    * anchoring — the missing anchoring is then reported as WARN, not FAIL.
    */
   profile?: string;
+  tsaCaPath?: string;
+  tsaCaSha256?: string;
+  manifestSha256?: string;
 }
 
 export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promise<VerifyReport> {
@@ -86,41 +91,122 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
   const warn = (name: string, detail: string, file?: string) =>
     checks.push({ name, ok: true, warn: true, detail, file });
 
-  // 1. hashes.sha256
+  const note = (name: string, detail: string, file?: string) =>
+    checks.push({ name, ok: true, note: true, detail, file });
+
+  // Fixed synthetic reference profile. Do not follow package-controlled paths.
+  const core = ["evidence.json", "neomundi_artifact.json", "association.json",
+    "signature.sig", "public_key.pem", "signing_info.json"];
+  const covered = [...core, "README.md", "verify.md"];
+  const required = new Set([...covered, "manifest.json"]);
+  const allowed = new Set([...required, "hashes.sha256", "README.md", "verify.md",
+    "REVIEW.md", "timestamps/README.md", "timestamps/tsa_ca.pem", "timestamps/tsa.crt",
+    ...["evidence", "neomundi", "association"].flatMap(n => [
+      "timestamps/" + n + ".tsr", "timestamps/" + n + ".tsq"])]);
+  const present = new Set<string>();
+  let root: string;
+  try { root = await realpath(dir); } catch (e) {
+    fail("package:path", String(e)); return { ok: false, checks };
+  }
+  async function inventory(folder: string, prefix = ""): Promise<void> {
+    for (const entry of await readdir(folder)) {
+      const file = prefix + entry;
+      const full = join(folder, entry);
+      const info = await lstat(full);
+      if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
+        throw new Error("Unsupported link or special file: " + file);
+      }
+      if (info.isDirectory()) await inventory(full, file + "/");
+      else present.add(file);
+    }
+  }
   try {
-    const raw = await readFile(join(dir, "hashes.sha256"), "utf8");
-    for (const line of raw.split(/\r?\n/).filter((l) => l.trim())) {
-      const m = line.match(/^([a-f0-9]{64})\s{2}(.+)$/);
-      if (!m) {
-        fail("hashes.sha256:format", `Malformed line: ${line}`);
-        continue;
-      }
+    await inventory(root);
+  } catch (e) {
+    fail("package:path", String(e));
+    return { ok: false, checks };
+  }
+  for (const file of present) {
+    if (!allowed.has(file)) warn("package:unlisted", "Not covered by the fixed reference profile.", file);
+    else if (!required.has(file) && file !== "hashes.sha256" && !file.endsWith(".tsr")) {
+      note("package:auxiliary", "Known auxiliary file; not authenticated by the manifest or signature.", file);
+    }
+  }
+  const hashes = new Map<string, string>();
+  try {
+    const raw = await readFile(join(root, "hashes.sha256"), "utf8");
+    for (const line of raw.split(/\r?\n/).filter(l => l.trim())) {
+      const m = line.match(/^([a-f0-9]{64})  (.+)$/);
+      if (!m) { fail("hashes.sha256:format", "Malformed checksum line."); continue; }
       const [, expected, file] = m;
-      const p = join(dir, file);
-      if (!existsSync(p)) {
-        fail("hashes.sha256:missing", `File referenced by hashes.sha256 is missing`, file);
+      if (!required.has(file) || hashes.has(file)) {
+        fail("hashes.sha256:entries", "Unexpected or duplicate entry.", file);
         continue;
       }
-      const actual = sha256Hex(await readFile(p));
-      if (actual !== expected) {
-        fail(
-          "hashes.sha256:mismatch",
-          `SHA-256 mismatch for ${file}. Expected ${expected}, got ${actual}. This file has been modified.`,
-          file,
-        );
-      } else {
-        pass("hashes.sha256", `OK ${file}`, file);
+      hashes.set(file, expected);
+      if (!present.has(file)) {
+        fail("hashes.sha256:missing", "Required file missing.", file);
+        continue;
       }
+      const actual = sha256Hex(await readFile(join(root, file)));
+      if (actual !== expected) fail("hashes.sha256:mismatch", "SHA-256 mismatch.", file);
+      else pass("hashes.sha256", "Listed file matches checksum.", file);
+    }
+    for (const file of required) {
+      if (!hashes.has(file)) fail("hashes.sha256:required", "Required checksum absent.", file);
     }
   } catch (e) {
-    fail("hashes.sha256:load", `Could not read hashes.sha256: ${(e as Error).message}`);
+    fail("hashes.sha256:load", String(e));
+  }
+
+  try {
+    const raw = await readFile(join(root, "manifest.json"));
+    const manifest = parseSeilxJson(raw.toString("utf8")) as any;
+    if (manifest.schema_version !== "seilx-manifest/0.1" ||
+        manifest.synthetic !== true || manifest.canonicalization !== "RFC8785" ||
+        manifest.hash_algorithm !== "SHA-256" || !Array.isArray(manifest.files)) {
+      throw new Error("Invalid reference manifest schema or synthetic flag.");
+    }
+    const manifestPaths = new Set<string>();
+    const metadata = new Set(["hashes.sha256", "timestamps/"]);
+    for (const item of manifest.files) {
+      if (!item || typeof item.path !== "string" ||
+          manifestPaths.has(item.path) || (!covered.includes(item.path) && !metadata.has(item.path))) {
+        throw new Error("Invalid or duplicate manifest entry.");
+      }
+      manifestPaths.add(item.path);
+      if (covered.includes(item.path) &&
+          (!hashes.has(item.path) || item.hash !== hashes.get(item.path))) {
+        throw new Error("Manifest checksum disagrees for " + item.path);
+      }
+    }
+    for (const f of [...covered, ...metadata]) {
+      if (!manifestPaths.has(f)) throw new Error("Missing manifest entry: " + f);
+    }
+    pass("manifest:structure", "Manifest structure and core checksum references agree.");
+    if (opts.manifestSha256 !== undefined) {
+      if (!/^[a-f0-9]{64}$/i.test(opts.manifestSha256) ||
+          sha256Hex(raw) !== opts.manifestSha256.toLowerCase()) {
+        fail("manifest:anchor", "Manifest differs from the caller-supplied digest.");
+      } else pass("manifest:anchor", "Manifest matches caller-supplied digest; external provenance is caller's responsibility.");
+    } else warn("manifest:anchor", "Manifest checksum is packet-local; no external digest supplied.");
+  } catch (e) {
+    fail("manifest:structure", String(e), "manifest.json");
   }
 
   // 2. Association references artifacts by their canonical SHA-256.
   let associationBytes: Buffer | null = null;
   try {
     associationBytes = await readFile(join(dir, "association.json"));
-    const association = JSON.parse(associationBytes.toString("utf8"));
+    const association = parseSeilxJson(associationBytes.toString("utf8")) as any;
+    if (association.schema_version !== "seilx-association/0.1" || association.synthetic !== true ||
+        association.hash_algorithm !== "SHA-256" || !Array.isArray(association.artifacts) ||
+        association.artifacts.length !== 2) throw new Error("Invalid reference association schema.");
+    const expectedRefs = new Set(["evidence.json", "neomundi_artifact.json"]);
+    for (const ref of association.artifacts) {
+      if (!ref || !expectedRefs.delete(ref.file) || typeof ref.hash !== "string" ||
+          !/^sha256:[a-f0-9]{64}$/.test(ref.hash)) throw new Error("Invalid, duplicate or unexpected association reference.");
+    }
     if (association.canonicalization !== "RFC8785") {
       fail(
         "association:canonicalization",
@@ -137,7 +223,7 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
         continue;
       }
       // The referenced artifact is itself canonical JSON — re-canonicalise and hash.
-      const parsed = JSON.parse(await readFile(p, "utf8"));
+      const parsed = parseSeilxJson(await readFile(p, "utf8"));
       const canonBytes = canonicalJson(parsed);
       const actual = sha256Hex(canonBytes);
       if (actual !== expectedHash) {
@@ -159,7 +245,7 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
     if (!associationBytes) throw new Error("association.json unavailable");
     // Signature is over the RFC 8785 canonical bytes of association.json.
     // Re-parse + re-canonicalise so a re-serialisation cannot slip past.
-    const canon = canonicalJson(JSON.parse(associationBytes.toString("utf8")));
+    const canon = canonicalJson(parseSeilxJson(associationBytes.toString("utf8")));
     const sig = await readFile(join(dir, "signature.sig"));
     const pub = await loadPublicKey(join(dir, "public_key.pem"));
     const ok = verifyBytes(pub, canon, sig);
@@ -183,7 +269,7 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
   // independently of the packet.
   try {
     const infoRaw = await readFile(join(dir, "signing_info.json"), "utf8");
-    const info = JSON.parse(infoRaw);
+    const info = parseSeilxJson(infoRaw) as any;
     const binding = info.identity_binding;
     const packetPubPem = await readFile(join(dir, "public_key.pem"), "utf8");
   const packetFp = publicKeyFingerprint(packetPubPem);
@@ -251,7 +337,7 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
       } else if (!externalPem) {
         pass(
           "identity",
-          `Packet public_key.pem fingerprint matches out-of-band SHA-256 (${expected}). Identity independently verified by fingerprint.`,
+          `Packet public_key.pem fingerprint matches out-of-band SHA-256 (${expected}). Caller-supplied fingerprint matches; identity provenance is caller responsibility.`,
           "signing_info.json",
         );
       }
@@ -263,7 +349,7 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
       if (externalFp === packetFp) {
         pass(
           "identity",
-          `External public key (${externalSource}) fingerprint matches packet public_key.pem (sha256=${packetFp}). Identity independently verified.`,
+          `External public key (${externalSource}) fingerprint matches packet public_key.pem (sha256=${packetFp}). Caller-supplied key matches; identity provenance is not established by this check alone.`,
           "signing_info.json",
         );
       } else {
@@ -296,99 +382,76 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
     warn("identity", `Could not read signing_info.json: ${(e as Error).message}`, "signing_info.json");
   }
 
-  // 4. RFC 3161 timestamps (optional).
-  const tsDir = join(dir, "timestamps");
-  if (existsSync(tsDir)) {
-    const files = (await readdir(tsDir)).filter((f) => f.endsWith(".tsr"));
-    const caFile = join(tsDir, "tsa_ca.pem");
-    if (files.length === 0) {
-      if (opts.profile === "integrity-only") {
-        warn(
-          "timestamps",
-          "No .tsr responses present, but --profile integrity-only was set. Temporal anchoring is deliberately not required for this run — the packet has no cryptographic proof it existed at any specific moment.",
-        );
-      } else {
-        fail(
-          "timestamps",
-          "No .tsr responses present. Temporal anchoring is UNVERIFIED — the packet has no cryptographic proof it existed at any specific moment. A SEILX evidence packet requires RFC 3161 timestamps by default; obtain tokens from a trusted TSA and re-run, or use --profile integrity-only to verify internal integrity only.",
-        );
-      }
-    } else if (!haveOpenssl()) {
-      fail("timestamps:openssl", "openssl not found on PATH — cannot verify RFC 3161 timestamps.");
-    } else {
-      const genTimes: Record<string, Date> = {};
-      const untrusted = join(tsDir, "tsa.crt");
-      for (const tsr of files) {
-        const dataFile = tsr.replace(/\.tsr$/, tsr.startsWith("neomundi") ? "_artifact.json" : ".json");
-        const explicit = join(tsDir, tsr + ".for");
-        const dataPath = existsSync(explicit)
-          ? join(dir, (await readFile(explicit, "utf8")).trim())
-          : join(dir, dataFile);
-        if (!existsSync(dataPath)) {
-          fail("timestamps:target", `Cannot find file to timestamp for ${tsr} (looked for ${dataFile})`, tsr);
-          continue;
-        }
-        const v = verifyTimestamp(dataPath, join(tsDir, tsr), caFile, untrusted);
-        if (v.ok) {
-          pass("timestamps:verify", `openssl ts -verify OK for ${tsr}`, tsr);
-        } else {
-          fail(
-            "timestamps:verify",
-            `RFC 3161 verify failed for ${tsr}.\ncommand: ${v.command}\nstdout: ${v.stdout}\nstderr: ${v.stderr}`,
-            tsr,
-          );
-        }
-        const gt = readTimestampGenTime(join(tsDir, tsr));
-        if (gt) genTimes[tsr] = gt;
-      }
-
-      // Construction order: association.tsr genTime MUST be strictly later
-      // than every source .tsr. RFC 3161 proves existence-no-later-than the
-      // asserted time; ordering is only proven when the TSA's time
-      // resolution (1 second for freetsa.org) actually distinguishes the
-      // events. Equal seconds => WARN (order not demonstrable), not PASS.
-      const assocTs = Object.entries(genTimes).find(([n]) => n.startsWith("association"));
-      if (assocTs) {
-        for (const [name, t] of Object.entries(genTimes)) {
-          if (name === assocTs[0]) continue;
-          const dt = t.getTime();
-          const at = assocTs[1].getTime();
-          if (dt > at) {
-            fail(
-              "timestamps:order",
-              `Construction-order violation: ${name} genTime (${t.toISOString()}) is AFTER association.tsr genTime (${assocTs[1].toISOString()}). Association claims to cover artifacts that did not yet exist.`,
-              name,
-            );
-          } else if (dt === at) {
-            warn(
-              "timestamps:order",
-              `Anchor order not demonstrable at TSA time granularity: ${name} and association.tsr share the same asserted second (${t.toISOString()}). RFC 3161 proves existence-no-later-than the asserted time; equal seconds do not prove which came first. Re-anchor association after a delay greater than the TSA's time resolution.`,
-              name,
-            );
-          } else {
-            pass(
-              "timestamps:order",
-              `${name} genTime strictly before association.tsr genTime (${t.toISOString()} < ${assocTs[1].toISOString()}).`,
-              name,
-            );
-          }
-        }
-      } else if (files.length > 0) {
-        fail("timestamps:order", "No association.tsr present — cannot check construction order.");
-      }
+  // Fixed targets, complete token set, caller-controlled and pinned CA bytes.
+  const pairs = [["evidence.tsr", "evidence.json"],
+    ["neomundi.tsr", "neomundi_artifact.json"], ["association.tsr", "association.json"]];
+  if (opts.profile !== undefined && opts.profile !== "integrity-only") {
+    fail("profile", "Unknown verification profile.");
+  }
+  const actualTokens = [...present].filter(f => f.startsWith("timestamps/") && f.endsWith(".tsr"));
+  const expectedTokens = new Set(pairs.map(([token]) => "timestamps/" + token));
+  for (const f of present) {
+    if (f.startsWith("timestamps/") && (f.endsWith(".for") ||
+        (f.endsWith(".tsr") && !expectedTokens.has(f)))) {
+      fail("timestamps:target", "Unexpected token or target override.", f);
     }
   }
-  else {
-    if (opts.profile === "integrity-only") {
-      warn(
-        "timestamps",
-        "No timestamps/ directory, but --profile integrity-only was set. Temporal anchoring is deliberately not required for this run.",
-      );
+  if (!actualTokens.length) {
+    if (opts.profile === "integrity-only") warn("timestamps", "No temporal evidence supplied; integrity-only.");
+    else fail("timestamps", "Required timestamps absent.");
+  } else {
+    for (const f of expectedTokens) {
+      if (!present.has(f)) fail("timestamps:required", "Required timestamp absent.", f);
+    }
+    if (!opts.tsaCaPath || !opts.tsaCaSha256) {
+      if (opts.tsaCaPath || opts.tsaCaSha256 || opts.profile !== "integrity-only") {
+        fail("timestamps:trust", "An external CA file and its independently established SHA-256 are both required.");
+      } else warn("timestamps:trust", "No external TSA trust established; temporal verification not performed.");
     } else {
-      fail(
-        "timestamps",
-        "No timestamps/ directory. Temporal anchoring is UNVERIFIED. A SEILX evidence packet requires RFC 3161 timestamps by default; add a timestamps/ directory with TSA tokens and re-run, or use --profile integrity-only to verify internal integrity only.",
-      );
+      let temp: string | undefined;
+      try {
+        const caReal = await realpath(opts.tsaCaPath);
+        const rel = relative(root, caReal);
+        if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep)) {
+          throw new Error("CA file must be outside the evidence packet.");
+        }
+        const caBytes = await readFile(caReal);
+        if (!/^[a-f0-9]{64}$/i.test(opts.tsaCaSha256) ||
+            sha256Hex(caBytes) !== opts.tsaCaSha256.toLowerCase()) {
+          throw new Error("CA digest mismatch.");
+        }
+        if (present.has("timestamps/tsa_ca.pem")) {
+          const bundled = await readFile(join(root,"timestamps","tsa_ca.pem"));
+          if (!bundled.equals(caBytes)) {
+            warn("timestamps:bundled-ca", "Bundled CA differs from the caller-pinned CA; only the caller-pinned CA is used.", "timestamps/tsa_ca.pem");
+          }
+        }
+        if (!haveOpenssl()) throw new Error("OpenSSL unavailable.");
+        temp = await mkdtemp(join(tmpdir(), "seilx-ca-"));
+        const caFile = join(temp, "pinned-ca.pem");
+        await writeFile(caFile, caBytes, { flag: "wx" });
+        pass("timestamps:trust", "CA bytes match caller-supplied digest; trust provenance is caller's responsibility.");
+        const genTimes: Record<string, Date> = {};
+        for (const [token, data] of pairs) {
+          if (!present.has("timestamps/" + token) || !present.has(data)) continue;
+          const tokenPath = join(root, "timestamps", token);
+          const v = verifyTimestamp(join(root, data), tokenPath, caFile, join(root, "timestamps", "tsa.crt"));
+          if (!v.ok) { fail("timestamps:verify", v.stderr || v.stdout, token); continue; }
+          const gt = readTimestampGenTime(tokenPath);
+          if (!gt) { fail("timestamps:time", "No parseable authenticated genTime.", token); continue; }
+          pass("timestamps:verify", "Token verified against caller-pinned CA.", token);
+          genTimes[token] = gt;
+        }
+        if (Object.keys(genTimes).length === pairs.length) {
+          const order = checkAnchorOrder(genTimes["association.tsr"], {
+            "evidence.tsr": genTimes["evidence.tsr"], "neomundi.tsr": genTimes["neomundi.tsr"] });
+          const detail = order.detail + " Token time ordering is not proof of artifact creation order.";
+          if (order.status === "FAIL") fail("timestamps:order", detail);
+          else if (order.status === "WARN") warn("timestamps:order", detail);
+          else pass("timestamps:order", detail);
+        }
+      } catch (e) { fail("timestamps:trust", String(e)); }
+      finally { if (temp) await rm(temp, { recursive: true, force: true }); }
     }
   }
 
@@ -398,7 +461,7 @@ export async function verifyPacket(dir: string, opts: VerifyOptions = {}): Promi
 export function formatReport(r: VerifyReport): string {
   const lines: string[] = [];
   for (const c of r.checks) {
-    const tag = !c.ok ? "FAIL" : c.warn ? "WARN" : "PASS";
+    const tag = !c.ok ? "FAIL" : c.warn ? "WARN" : c.note ? "NOTE" : "PASS";
     lines.push(`${tag}  ${c.name}${c.file ? `  [${c.file}]` : ""}: ${c.detail}`);
   }
   const warns = r.checks.filter((c) => c.ok && c.warn);
@@ -407,10 +470,10 @@ export function formatReport(r: VerifyReport): string {
     lines.push("VERIFICATION FAILED — see FAIL lines above.");
   } else if (warns.length > 0) {
     lines.push(
-      `VERIFIED with ${warns.length} warning(s) — cryptographic checks passed, but see WARN lines above. Do not read the result as proof of authorship until every warning is resolved.`,
+      `VERIFIED with ${warns.length} warning(s) — see WARN lines above; warned claims are not established.`,
     );
   } else {
-    lines.push("VERIFIED — all checks passed.");
+    lines.push("VERIFIED — applicable checks passed. NOTE entries are unverified auxiliary material, not attested content.");
   }
   return lines.join("\n");
 }
@@ -421,7 +484,7 @@ export function formatReport(r: VerifyReport): string {
  * NOT a supported interface — parse this instead.
  */
 export interface VerifyReportJson {
-  schema_version: "seilx-verify-report/0.1";
+  schema_version: "seilx-verify-report/0.2";
   tool: { name: "seilx"; version: string };
   verified_at: string;
   packet_dir: string;
@@ -430,11 +493,12 @@ export interface VerifyReportJson {
     pass: number;
     warn: number;
     fail: number;
+    note: number;
     status: "PASS" | "WARN" | "FAIL";
   };
   checks: Array<{
     name: string;
-    status: "PASS" | "WARN" | "FAIL";
+    status: "PASS" | "WARN" | "FAIL" | "NOTE";
     detail: string;
     file?: string;
   }>;
@@ -447,21 +511,22 @@ export function toJsonReport(
 ): VerifyReportJson {
   const checks = r.checks.map((c) => ({
     name: c.name,
-    status: (!c.ok ? "FAIL" : c.warn ? "WARN" : "PASS") as "PASS" | "WARN" | "FAIL",
+    status: (!c.ok ? "FAIL" : c.warn ? "WARN" : c.note ? "NOTE" : "PASS") as "PASS" | "WARN" | "FAIL" | "NOTE",
     detail: c.detail,
     ...(c.file ? { file: c.file } : {}),
   }));
   const pass = checks.filter((c) => c.status === "PASS").length;
   const warn = checks.filter((c) => c.status === "WARN").length;
   const fail = checks.filter((c) => c.status === "FAIL").length;
+  const note = checks.filter((c) => c.status === "NOTE").length;
   const status: "PASS" | "WARN" | "FAIL" = fail > 0 ? "FAIL" : warn > 0 ? "WARN" : "PASS";
   return {
-    schema_version: "seilx-verify-report/0.1",
+    schema_version: "seilx-verify-report/0.2",
     tool: { name: "seilx", version: toolVersion },
     verified_at: new Date().toISOString(),
     packet_dir: packetDir,
     ok: r.ok,
-    summary: { pass, warn, fail, status },
+    summary: { pass, warn, fail, note, status },
     checks,
   };
 }

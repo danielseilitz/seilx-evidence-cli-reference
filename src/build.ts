@@ -19,120 +19,31 @@ function resolveBuildTime(explicit?: string): string {
   return new Date().toISOString();
 }
 
-const README = `# Evidence_Packet_001 — SEILX reference implementation v0.1
+export const README = `# SEILX synthetic reference packet
 
-**Synthetic. Reference only. Not a production system.**
-
-This packet demonstrates the SEILX dual-anchor architecture:
-
-- Each originating system (SEILX, NeoMundi) produces its own artifact.
-- A neutral \`association.json\` references those artifacts by their
-  RFC 8785 canonical SHA-256 hashes.
-- The association is signed (Ed25519) and independently timestamped
-  (RFC 3161) by SEILX.
-
-No claim is made about legal admissibility, content truth or the
-measurement correctness of any referenced artifact.
-
-## Contents
-
-| File | Role |
-|------|------|
-| \`evidence.json\` | Synthetic SEILX evidence artifact |
-| \`neomundi_artifact.json\` | Synthetic NeoMundi measurement artifact |
-| \`association.json\` | Neutral association object (references artifacts by hash) |
-| \`signature.sig\` | Ed25519 signature over RFC 8785 canonical \`association.json\` |
-| \`public_key.pem\` | Verifier public key |
-| \`signing_info.json\` | Signature metadata (algorithm, canonicalization, covered file) |
-| \`hashes.sha256\` | Plain \`sha256sum -c\` compatible checksum file |
-| \`manifest.json\` | External manifest — listing of all files with hashes and roles |
-| \`verify.md\` | Step-by-step verification with standard tools |
-| \`timestamps/\` | Place RFC 3161 \`.tsr\` responses here after obtaining them |
-
-## Verifying
-
-See \`verify.md\`. The SEILX verifier is a convenience only; every
-security-relevant claim is independently checkable with \`openssl\` and
-\`sha256sum\`.
-
-## Tamper test
-
-Open \`evidence.json\` in a text editor, change a single digit, save,
-then re-run the verifier. Verification MUST fail and MUST name the
-affected file.
-
-## Note on the packet signing key
-
-The \`public_key.pem\` included in this example packet is the ephemeral
-public key corresponding to the private key used to sign this specific
-synthetic packet.
-
-It is not intended to represent a persistent SEILX production identity or
-to match any separately published SEILX public key.
-
-Independent verification of this packet should therefore use the
-\`public_key.pem\` included with the packet.
+This is a fixed synthetic reference profile. It is not production evidence.
+The association signature covers canonical association.json, not all packet
+files. The manifest is not signed. See verify.md for external trust inputs.
+No claim of legal admissibility, content truth or document creation order.
 `;
 
-const VERIFY = `# Verification — standard tools only
+export const VERIFY = `# Verify this synthetic packet
 
-All commands below use \`openssl\` and \`sha256sum\`. The SEILX verifier
-(\`seilx verify .\`) is a convenience wrapper that runs the same checks.
+1. Check the listed raw-byte hashes and required inventory using the CLI.
+2. Use an externally established signing key or SPKI-DER fingerprint for key binding.
+3. For temporal verification, supply an external TSA CA file and its previously
+   established exact-byte SHA-256. Never trust a CA extracted from the packet.
+4. For manifest anchoring, supply a previously established manifest SHA-256.
+5. Without temporal evidence, explicitly request the integrity-only profile.
 
-## 1. Verify file hashes
+Command from the repository root (replace placeholders):
 
-\`\`\`sh
-sha256sum -c hashes.sha256
-\`\`\`
+    node bin/seilx.mjs verify /path/to/packet --tsa-ca /external/ca.pem --tsa-ca-sha256 <64-hex> --external-key /external/public.pem --manifest-sha256 <64-hex> --json
 
-Every line must report \`OK\`. A one-byte change to any listed file
-produces a \`FAILED\` line naming that file.
-
-## 2. Verify the signature over the association
-
-The signature is Ed25519 over the **RFC 8785 canonical UTF-8 encoding**
-of \`association.json\`. Canonicalise it, then verify:
-
-\`\`\`sh
-# Re-canonicalise association.json with any RFC 8785 tool (jcs, our CLI,
-# or a scripted equivalent) and write the bytes to association.canonical.
-seilx canonicalize association.json > association.canonical
-
-openssl pkeyutl -verify -pubin -inkey public_key.pem \\
-  -rawin -in association.canonical \\
-  -sigfile signature.sig
-\`\`\`
-
-Expected output: \`Signature Verified Successfully\`.
-
-## 3. Verify the RFC 3161 timestamps (once obtained)
-
-For each \`.tsr\` in \`timestamps/\` (produced by a real TSA against the
-matching \`.tsq\`), run:
-
-\`\`\`sh
-openssl ts -verify -data <artifact> -in timestamps/<artifact>.tsr \\
-  -CAfile timestamps/tsa_ca.pem
-\`\`\`
-
-Expected: \`Verification: OK\`.
-
-## 4. Verify construction order
-
-Extract the \`genTime\` from each response:
-
-\`\`\`sh
-openssl ts -reply -in timestamps/association.tsr -text | grep 'Time stamp'
-\`\`\`
-
-\`association.tsr.genTime\` MUST be greater than or equal to every
-artifact \`.tsr.genTime\`. If it is earlier, the association claims to
-cover artifacts that did not yet exist — reject the packet.
-
-## 5. Tamper test
-
-Open any listed file, flip one byte, save, re-run step 1. The output
-MUST include a \`FAILED\` line for that file.
+PASS covers applicable checks only. WARN marks an unresolved claim or mismatch
+in auxiliary material. NOTE identifies auxiliary material that is not authenticated;
+it does not attest those bytes. FAIL rejects the packet. Token time ordering is
+not proof of creation order. Do not copy trust inputs from this packet.
 `;
 
 export interface BuildOptions {
@@ -178,7 +89,7 @@ for (const file of await readdir(timestampsDir)) {
     },
     observation: {
       type: "synthetic",
-      note: "Reference implementation v0.1. Not a real observation.",
+      note: "Reference implementation v0.2.0. Not a real observation.",
     },
   };
 
@@ -280,6 +191,9 @@ for (const file of await readdir(timestampsDir)) {
   if (identityMeta) signingInfo.identity = identityMeta;
   await writeFile(join(outDir, "signing_info.json"), canonicalJson(signingInfo));
 
+  await writeFile(join(outDir, "README.md"), README);
+  await writeFile(join(outDir, "verify.md"), VERIFY);
+
   // 4. hashes.sha256 (sha256sum -c compatible)
   const filesForHashes = [
     "evidence.json",
@@ -288,6 +202,8 @@ for (const file of await readdir(timestampsDir)) {
     "signature.sig",
     "public_key.pem",
     "signing_info.json",
+    "README.md",
+    "verify.md",
   ];
   const hashLines: string[] = [];
   for (const f of filesForHashes) {
@@ -300,7 +216,7 @@ for (const file of await readdir(timestampsDir)) {
   const manifest = {
     schema_version: "seilx-manifest/0.1",
     synthetic: true,
-    reference_implementation_version: "v0.1",
+    reference_implementation_version: "v0.2.0",
     canonicalization: "RFC8785",
     hash_algorithm: "SHA-256",
     built_at: now,
@@ -321,22 +237,21 @@ for (const file of await readdir(timestampsDir)) {
         role: fileRole(f),
       })),
       { path: "hashes.sha256", role: "checksums" },
-      { path: "verify.md", role: "documentation" },
-      { path: "README.md", role: "documentation" },
       { path: "timestamps/", role: "rfc3161-responses" },
     ],
     disclaimers: [
-      "Synthetic. Reference implementation v0.1.",
+      "Synthetic. Reference implementation v0.2.0.",
       "No claim of legal admissibility.",
       "No claim of content truth.",
       "No claim of production readiness.",
     ],
   };
-  await writeFile(join(outDir, "manifest.json"), canonicalJson(manifest));
+  const manifestBytes = canonicalJson(manifest);
+  await writeFile(join(outDir, "manifest.json"), manifestBytes);
+  hashLines.push(sha256Hex(manifestBytes) + "  manifest.json");
+  await writeFile(join(outDir, "hashes.sha256"), hashLines.join("\n") + "\n");
 
-  // 6. Docs.
-  await writeFile(join(outDir, "README.md"), README);
-  await writeFile(join(outDir, "verify.md"), VERIFY);
+  // 6. Timestamp acquisition instructions (auxiliary).
   await writeFile(
     join(outDir, "timestamps", "README.md"),
     "# Timestamps\n\n" +
@@ -344,14 +259,18 @@ for (const file of await readdir(timestampsDir)) {
       "- `evidence.tsr`      — timestamp of `../evidence.json`\n" +
       "- `neomundi.tsr`      — timestamp of `../neomundi_artifact.json`\n" +
       "- `association.tsr`   — timestamp of `../association.json`\n" +
-      "- `tsa_ca.pem`        — TSA CA chain used for `openssl ts -verify`\n\n" +
+      "- `tsa_ca.pem`        — copy of the TSA CA, for reference only\n\n" +
+      "`seilx verify` never uses `tsa_ca.pem` from this folder as a trust anchor.\n" +
+      "Supply a CA file from outside the packet with `--tsa-ca` and `--tsa-ca-sha256`.\n\n" +
       "Generate a request with:\n\n" +
       "```sh\n" +
       "openssl ts -query -data ../evidence.json -sha256 -cert -out evidence.tsq\n" +
       "curl -sS -H 'Content-Type: application/timestamp-query' \\\n" +
       "  --data-binary @evidence.tsq https://freetsa.org/tsr > evidence.tsr\n" +
       "```\n\n" +
-      "Construction-order rule: `association.tsr.genTime` MUST be >= every artifact `.tsr.genTime`.\n",
+      "Token order: `association.tsr` must be later than every artifact token. The same\n" +
+      "second gives WARN, an earlier time gives FAIL. Token order does not prove the\n" +
+      "order in which the files were created.\n",
   );
 
   return outDir;
@@ -369,6 +288,9 @@ function fileRole(f: string): string {
       return "seilx.signature";
     case "public_key.pem":
       return "seilx.public_key";
+    case "README.md":
+    case "verify.md":
+      return "documentation";
     case "signing_info.json":
       return "seilx.signing_info";
     default:

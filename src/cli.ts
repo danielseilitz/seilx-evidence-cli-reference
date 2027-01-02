@@ -9,9 +9,9 @@ import { acquireTimestamps, formatTimestampReport } from "./timestamp.ts";
 import { packagePacket, formatPackageReport } from "./package.ts";
 import { exportPublicKey, formatExportReport } from "./export.ts";
 
-const TOOL_VERSION = "0.1.0";
+const TOOL_VERSION = "0.2.0";
 
-const HELP = `seilx — SEILX reference implementation v0.1 (synthetic, not production)
+const HELP = `seilx — SEILX reference implementation v0.2.0 (synthetic, not production)
 
 Usage:
   seilx build <outDir> [--key <private_key.pem>]
@@ -25,7 +25,7 @@ Usage:
   seilx verify <packetDir>
       Verify hashes, association references, Ed25519 signature,
       and (if timestamps/ contains .tsr files) RFC 3161 responses
-      plus construction-order consistency.
+      plus the order of the token times.
       Optional: --external-key <public_key.pem> to bind identity out-of-band.
       Optional: --external-key-url <https://...> to fetch the key over HTTPS
       (convenience; the security value is still the fingerprint match).
@@ -35,8 +35,11 @@ Usage:
       (release notes, DNS TXT).
       Only when one of these matches can identity status become PASS;
       otherwise it stays WARN.
+      Required for temporal verification: --tsa-ca <external-file> and
+      --tsa-ca-sha256 <SHA-256 of exact CA file bytes>.
+      Optional: --manifest-sha256 <externally established manifest digest>.
       Optional: --json to emit a machine-readable verification report
-      (schema seilx-verify-report/0.1). Non-zero exit on FAIL.
+      (schema seilx-verify-report/0.2). Non-zero exit on FAIL.
       Optional: --profile integrity-only to verify internal integrity
       without requiring RFC 3161 temporal anchoring (missing timestamps
       become a WARN instead of the default FAIL).
@@ -54,9 +57,11 @@ Usage:
       Acquire fresh RFC 3161 timestamps for the packet's artifacts from a
       public TSA (default: https://freetsa.org/tsr). A new .tsq (fresh
       nonce) is generated per artifact; responses are saved as .tsr and
-      verified with 'openssl ts -verify' against an explicitly trusted CA.
+      checked with 'openssl ts -verify' against the CA stored in the packet.
+      This is acquisition only: the best status is WARN. Run 'verify' with an
+      external CA afterwards.
       Reports TSA URL, exact OpenSSL commands, artifact SHA-256, asserted
-      time, chain-verify result, and final PASS/WARN/FAIL status.
+      time, chain-verify result, and final WARN/FAIL status.
   seilx canonicalize <file.json>
       Emit the RFC 8785 canonical UTF-8 bytes of the given JSON file to stdout.
   seilx keygen <outDir>
@@ -66,11 +71,13 @@ Usage:
       location together with its SHA-256(SPKI-DER) fingerprint. The result is meant
       to be published at a stable URL (e.g. GitHub repo, SEILX domain) so
       independent verifiers can run:
-        seilx verify <packetDir> --external-key <exported_public_key.pem>
+        seilx verify <packetDir> --external-key <exported_public_key.pem> \\
+          --tsa-ca <external-file> --tsa-ca-sha256 <sha256 hex>
       Never touches, reads, or emits any private key material. Refuses to
       run if a private_key.pem is found next to the packet's public key.
   seilx demo
       Alias for: build examples/Evidence_Packet_001
+      Overwrites the bundled sample packet and removes its timestamps.
 
 Nothing here claims legal admissibility, content truth or production
 readiness. All artifacts are marked synthetic.`;
@@ -82,6 +89,35 @@ function arg(argv: string[], name: string): string | undefined {
 
 async function main() {
   const [, , cmd, ...rest] = process.argv;
+  const optionSchema: Record<string, { positionals: number; values: string[]; flags: string[] }> = {
+    build: {positionals: 1, values: ["--key", "--identity", "--source-date"], flags: []},
+    verify: {positionals: 1, values: ["--external-key", "--external-key-url", "--external-fingerprint", "--profile", "--tsa-ca", "--tsa-ca-sha256", "--manifest-sha256"], flags: ["--json"]},
+    timestamp: {positionals: 1, values: ["--tsa-url"], flags: ["--json"]},
+    package: {positionals: 1, values: ["--out"], flags: []},
+    "export-pubkey": {positionals: 1, values: ["--out"], flags: ["--json"]},
+    canonicalize: {positionals: 1, values: [], flags: []},
+    keygen: {positionals: 1, values: [], flags: []},
+    demo: {positionals: 0, values: [], flags: []},
+    test: {positionals: 0, values: [], flags: []},
+  };
+  if (Object.hasOwn(optionSchema, cmd)) {
+    const schema = optionSchema[cmd];
+    const seen = new Set<string>();
+    for (let i = 0; i < rest.length; i++) {
+      const token = rest[i];
+      if (i < schema.positionals) {
+        if (token.startsWith("-")) throw new Error("Missing positional argument");
+        continue;
+      }
+      if (seen.has(token)) throw new Error("Duplicate option: " + token);
+      seen.add(token);
+      if (schema.flags.includes(token)) continue;
+      if (!schema.values.includes(token)) throw new Error("Unknown option: " + token);
+      if (i+1 >= rest.length || rest[i+1].startsWith("--")) throw new Error("Missing option value: " + token);
+      i++;
+    }
+    if (rest.length < schema.positionals) throw new Error("Missing positional argument");
+  }
   switch (cmd) {
     case "build": {
       const outDir = rest[0];
@@ -118,6 +154,9 @@ async function main() {
         externalKeyUrl,
         externalFingerprint,
         profile,
+        tsaCaPath: arg(rest, "--tsa-ca"),
+        tsaCaSha256: arg(rest, "--tsa-ca-sha256"),
+        manifestSha256: arg(rest, "--manifest-sha256"),
       });
       if (asJson) {
         const jr = toJsonReport(r, dir, TOOL_VERSION);
@@ -158,7 +197,7 @@ async function main() {
       } else {
         console.log(formatTimestampReport(report));
       }
-      process.exit(report.final_status === "PASS" ? 0 : 1);
+      process.exit(report.final_status === "FAIL" ? 1 : 0);
       return;
     }
     case "canonicalize": {

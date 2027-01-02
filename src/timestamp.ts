@@ -161,7 +161,7 @@ export async function acquireTimestamps(opts: TimestampOptions): Promise<Timesta
     ? "FAIL"
     : order_status === "WARN"
     ? "WARN"
-    : "PASS";
+    : "WARN";
 
   return {
     tsa_url: tsaUrl,
@@ -193,10 +193,11 @@ export function formatTimestampReport(r: TimestampReport): string {
     if (a.verify_stderr) out.push(`  openssl stderr:\n${indent(a.verify_stderr, "    ")}`);
     out.push("");
   }
+  out.push("Acquisition only: cached/downloaded CA is not an independently pinned trust anchor. Re-run verify with external CA and digest.");
   out.push(`FINAL STATUS: ${r.final_status}`);
   out.push(`Order status: ${r.order_status} — ${r.order_detail}`);
   out.push(
-    "Note: RFC 3161 proves existence-no-later-than the asserted time. Ordering is only proven where the TSA's time resolution (typically 1 s) distinguishes the events.",
+    "Note: RFC 3161 proves existence-no-later-than the asserted time. Token order is not proof of artifact creation order.",
   );
   return out.join("\n");
 }

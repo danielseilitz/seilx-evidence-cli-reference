@@ -119,7 +119,7 @@ async function scanForPrivate(dir: string, scanned: string[]): Promise<void> {
 function renderPublishMd(fp: string): string {
   return `# SEILX signing key — publication artifact
 
-**Synthetic reference implementation v0.1.**
+**Synthetic reference implementation v0.2.0.**
 
 This directory holds the SEILX signing key in a form suitable for
 publication at a stable, out-of-packet URL (GitHub repo, SEILX domain,
@@ -160,7 +160,8 @@ only when both the file hash and the quoted fingerprint agree.
    \`\`\`
 3. Run identity-bound verification on a received packet:
    \`\`\`sh
-   seilx verify <packet_dir> --external-key seilx_public.pem
+   seilx verify <packet_dir> --external-key seilx_public.pem \\
+     --tsa-ca /external/ca.pem --tsa-ca-sha256 <64-hex>
    \`\`\`
    The identity check reaches \`PASS\` only when the packet's
    \`public_key.pem\` fingerprint equals the fingerprint above.

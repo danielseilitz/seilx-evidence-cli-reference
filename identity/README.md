@@ -1,6 +1,6 @@
 # SEILX signing-identity metadata
 
-**Synthetic reference implementation v0.1.**
+**Synthetic reference implementation v0.2.0.**
 
 This directory holds the **public** identity descriptor for a SEILX
 signing key. It contains no private key material and never will.
